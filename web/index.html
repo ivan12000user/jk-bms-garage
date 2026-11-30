@@ -664,6 +664,7 @@ canvas {
 const $ = id => document.getElementById(id);
 
 function num(v, d=2) {
+  if (v == null || v === "") return "—";
   const n = Number(v);
   return Number.isFinite(n)
     ? n.toFixed(d)
@@ -858,7 +859,7 @@ function drawChart(canvas, rows, key) {
   const vals = rows
     .map(r => ({
       x:Number(r.ts),
-      y:Number(r[key])
+      y:r[key] === "" ? NaN : Number(r[key])
     }))
     .filter(p =>
       Number.isFinite(p.x)
