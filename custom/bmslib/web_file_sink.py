@@ -1,7 +1,10 @@
 import csv
 import json
+import logging
 import math
 import os
+import shutil
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,6 +56,8 @@ class WebFileSink:
         self.states = {}
         self.last_history_ts = {}
         self.last_trim = 0
+        self.trim_worker = None
+        self.history_lock = threading.Lock()
 
     @staticmethod
     def _finite(value):
@@ -79,7 +84,7 @@ class WebFileSink:
         except Exception:
             return None
 
-        if not math.isfinite(value):
+        if not math.isfinite(value) or value <= 0:
             return None
 
         # BatMON fetch_voltages normally supplies mV.
@@ -165,7 +170,7 @@ class WebFileSink:
             ),
         })
 
-        self._write_state(bms_name)
+        # BmsSampler calls publish_voltages next, including on a cell read error.
 
     def publish_voltages(
         self,
@@ -174,39 +179,20 @@ class WebFileSink:
         short=False,
         tags=None
     ):
-        if not voltages:
-            return
-
+        values = voltages or []
         cells = [
-            self._cell_to_v(x)
-            for x in voltages
+            self._cell_to_v(values[i]) if i < len(values) else None
+            for i in range(4)
         ]
-
-        cells = [
-            x for x in cells
-            if x is not None
-        ]
-
-        if not cells:
-            return
-
-        state = self.states.setdefault(
-            bms_name, {}
-        )
-
-        state["cells"] = cells
-        state["cell_min"] = round(
-            min(cells), 4
-        )
-        state["cell_max"] = round(
-            max(cells), 4
-        )
-        state["cell_delta"] = round(
-            max(cells) - min(cells), 4
-        )
-        state["cell_average"] = round(
-            sum(cells) / len(cells), 4
-        )
+        complete = len(values) == 4 and None not in cells
+        state = self.states[bms_name]
+        state.update({
+            "cells": cells,
+            "cell_min": min(cells) if complete else None,
+            "cell_max": max(cells) if complete else None,
+            "cell_delta": round(max(cells) - min(cells), 4) if complete else None,
+            "cell_average": round(sum(cells) / 4, 4) if complete else None,
+        })
 
         self._write_state(bms_name)
         self._append_history(bms_name)
@@ -271,8 +257,6 @@ class WebFileSink:
         if ts <= prev:
             return
 
-        self.last_history_ts[bms_name] = ts
-
         cells = state.get("cells", [])
         temps = state.get(
             "temperatures", []
@@ -323,71 +307,49 @@ class WebFileSink:
                 state.get("uptime"),
         }
 
-        new_file = not self.history_path.exists()
+        with self.history_lock:
+            new_file = not self.history_path.exists()
+            with self.history_path.open("a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=self.HISTORY_FIELDS)
+                if new_file:
+                    writer.writeheader()
+                writer.writerow(row)
+        self.last_history_ts[bms_name] = ts
 
-        with self.history_path.open(
-            "a",
-            newline="",
-            encoding="utf-8"
-        ) as f:
-            writer = csv.DictWriter(
-                f,
-                fieldnames=self.HISTORY_FIELDS
-            )
-
-            if new_file:
-                writer.writeheader()
-
-            writer.writerow(row)
-
-        now = time.time()
-
-        if now - self.last_trim > 900:
+        now = time.monotonic()
+        if self.trim_worker is None or (
+            now - self.last_trim >= 900 and not self.trim_worker.is_alive()
+        ):
             self.last_trim = now
-            self._trim_history()
+            self.trim_worker = threading.Thread(target=self._trim_history, daemon=True)
+            self.trim_worker.start()
 
     def _trim_history(self):
-        if not self.history_path.exists():
-            return
+        cutoff = time.time() - self.history_hours * 3600
+        tmp = self.history_path.with_suffix(".csv.tmp")
+        try:
+            # Each numeric history row is one line. Snapshot a complete row boundary.
+            with self.history_lock:
+                boundary = self.history_path.stat().st_size
 
-        cutoff = (
-            time.time()
-            - self.history_hours * 3600
-        )
+            with self.history_path.open("rb") as src, tmp.open("wb") as dst:
+                dst.write(src.readline())
+                while src.tell() < boundary:
+                    line = src.readline()
+                    if not line:
+                        raise OSError("History truncated during retention pass")
+                    try:
+                        ts = float(line.split(b",", 1)[0])
+                    except ValueError:
+                        continue
+                    if ts >= cutoff:
+                        dst.write(line)
 
-        tmp = self.history_path.with_suffix(
-            ".csv.tmp"
-        )
-
-        with self.history_path.open(
-            "r",
-            newline="",
-            encoding="utf-8"
-        ) as src, tmp.open(
-            "w",
-            newline="",
-            encoding="utf-8"
-        ) as dst:
-
-            reader = csv.DictReader(src)
-
-            writer = csv.DictWriter(
-                dst,
-                fieldnames=self.HISTORY_FIELDS
-            )
-
-            writer.writeheader()
-
-            for row in reader:
-                try:
-                    ts = float(row["ts"])
-                except Exception:
-                    continue
-
-                if ts >= cutoff:
-                    writer.writerow(row)
-
-        os.replace(
-            tmp,
-            self.history_path
-        )
+            # Carry over all samples appended while the old rows were being filtered.
+            with self.history_lock:
+                with self.history_path.open("rb") as src, tmp.open("ab") as dst:
+                    src.seek(boundary)
+                    shutil.copyfileobj(src, dst)
+                os.replace(tmp, self.history_path)
+        except OSError:
+            logging.getLogger(__name__).exception("Failed to trim JK BMS history")
